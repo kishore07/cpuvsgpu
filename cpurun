@@ -1,0 +1,366 @@
+!pip install flask pyngrok torch torchvision pillow psutil pynvml plotly
+%%writefile app.py
+
+from flask import Flask, request, render_template_string
+import os
+import time
+import psutil
+import torch
+import torchvision.transforms as transforms
+
+from torchvision.models import resnet50, ResNet50_Weights
+
+from PIL import Image
+
+from pynvml import *
+
+UPLOAD_FOLDER = "uploads"
+
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+
+app = Flask(__name__)
+
+
+##############################################
+# HTML
+##############################################
+
+HTML = """
+<!DOCTYPE html>
+
+<html>
+<head>
+
+<title>CPU vs GPU Benchmark</title>
+
+<style>
+
+body{
+font-family:Arial;
+padding:20px;
+background:#f4f6f9;
+}
+
+h1{
+color:#333;
+}
+
+.card{
+background:white;
+padding:15px;
+margin:10px;
+border-radius:10px;
+box-shadow:0px 2px 5px rgba(0,0,0,0.2);
+}
+
+.result{
+display:grid;
+grid-template-columns:repeat(2,1fr);
+gap:15px;
+}
+
+button{
+padding:10px 20px;
+background:#0078d4;
+color:white;
+border:none;
+border-radius:5px;
+cursor:pointer;
+}
+
+button:hover{
+background:#005ea6;
+}
+
+</style>
+
+</head>
+
+<body>
+
+<h1>
+CPU vs GPU (Tesla T4)
+Image Classification Benchmark
+</h1>
+
+<form action="/upload" method="post"
+enctype="multipart/form-data">
+
+<input type="file"
+name="images"
+multiple>
+
+<br><br>
+
+<button type="submit">
+Upload Images
+</button>
+
+</form>
+
+<br>
+
+<form action="/benchmark" method="post">
+
+<button type="submit">
+Run Benchmark
+</button>
+
+</form>
+
+{{result|safe}}
+
+</body>
+
+</html>
+"""
+
+##############################################
+# UTILITIES
+##############################################
+
+transform = transforms.Compose([
+    transforms.Resize((224,224)),
+    transforms.ToTensor(),
+])
+
+weights = ResNet50_Weights.DEFAULT
+
+def load_images():
+
+    imgs = []
+
+    for f in os.listdir(UPLOAD_FOLDER):
+
+        if f.lower().endswith(
+            (".jpg",".jpeg",".png")
+        ):
+            path = os.path.join(
+                UPLOAD_FOLDER,
+                f
+            )
+
+            img = Image.open(path).convert("RGB")
+
+            imgs.append(transform(img))
+
+    return imgs
+
+
+def get_gpu_stats():
+
+    try:
+
+        nvmlInit()
+
+        h = nvmlDeviceGetHandleByIndex(0)
+
+        util = nvmlDeviceGetUtilizationRates(h)
+
+        mem = nvmlDeviceGetMemoryInfo(h)
+
+        return (
+            util.gpu,
+            mem.used/(1024*1024)
+        )
+
+    except:
+
+        return (0,0)
+
+
+##############################################
+# BENCHMARK
+##############################################
+
+def run_benchmark(device_name):
+
+    device = torch.device(device_name)
+
+    start_load = time.time()
+
+    model = resnet50(weights=weights)
+
+    model.eval()
+
+    model.to(device)
+
+    model_load_time = time.time() - start_load
+
+
+    images = load_images()
+
+    start = time.time()
+
+    with torch.no_grad():
+
+        for img in images:
+
+            batch = img.unsqueeze(0).to(device)
+
+            _ = model(batch)
+
+    if device_name == "cuda":
+
+        torch.cuda.synchronize()
+
+    inference_time = time.time() - start
+
+    total_images = len(images)
+
+    throughput = total_images / inference_time
+
+    avg_ms = (inference_time / total_images)*1000
+
+    gpu_util, gpu_mem = get_gpu_stats()
+
+    return {
+
+        "device":device_name,
+        "images":total_images,
+        "inference_time":round(
+            inference_time,3
+        ),
+        "avg_ms":round(avg_ms,2),
+        "throughput":round(
+            throughput,2
+        ),
+        "model_load_time":round(
+            model_load_time,3
+        ),
+        "cpu_util":psutil.cpu_percent(),
+        "gpu_util":gpu_util,
+        "gpu_mem":round(gpu_mem,2)
+
+    }
+
+
+##############################################
+# ROUTES
+##############################################
+
+@app.route("/")
+def home():
+
+    return render_template_string(
+        HTML,
+        result=""
+    )
+
+
+@app.route("/upload", methods=["POST"])
+def upload():
+
+    files = request.files.getlist(
+        "images"
+    )
+
+    for f in files:
+
+        f.save(
+            os.path.join(
+                UPLOAD_FOLDER,
+                f.filename
+            )
+        )
+
+    return (
+        "<h2>"
+        + str(len(files))
+        + " images uploaded."
+        + "</h2>"
+        + '<a href="/">Back</a>'
+    )
+
+
+@app.route("/benchmark", methods=["POST"])
+def benchmark():
+
+    cpu = run_benchmark("cpu")
+
+    gpu = run_benchmark("cuda")
+
+    speedup = round(
+        cpu["inference_time"]
+        /
+        gpu["inference_time"],
+        2
+    )
+
+    result = f"""
+
+    <div class='result'>
+
+        <div class='card'>
+
+            <h2>CPU (16 vCPU)</h2>
+
+            <p>Images: {cpu['images']}</p>
+
+            <p>Total Time:
+            {cpu['inference_time']} sec</p>
+
+            <p>Avg Time/Image:
+            {cpu['avg_ms']} ms</p>
+
+            <p>Throughput:
+            {cpu['throughput']}
+            img/sec</p>
+
+            <p>CPU Util:
+            {cpu['cpu_util']}%</p>
+
+        </div>
+
+
+        <div class='card'>
+
+            <h2>Tesla T4 GPU</h2>
+
+            <p>Images:
+            {gpu['images']}</p>
+
+            <p>Total Time:
+            {gpu['inference_time']} sec</p>
+
+            <p>Avg Time/Image:
+            {gpu['avg_ms']} ms</p>
+
+            <p>Throughput:
+            {gpu['throughput']}
+            img/sec</p>
+
+            <p>GPU Util:
+            {gpu['gpu_util']}%</p>
+
+            <p>GPU Memory:
+            {gpu['gpu_mem']} MB</p>
+
+        </div>
+
+    </div>
+
+    <div class='card'>
+
+        <h1>
+        GPU SPEEDUP = {speedup}x
+        </h1>
+
+    </div>
+
+    """
+
+    return render_template_string(
+        HTML,
+        result=result
+    )
+
+
+##############################################
+
+if __name__ == "__main__":
+
+    app.run(
+        host="0.0.0.0",
+        port=5000
+    )
